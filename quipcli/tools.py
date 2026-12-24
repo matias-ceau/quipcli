@@ -8,15 +8,60 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import IO
 
 _MAX_OUTPUT_CHARS = 4000
+
+
+def _open_tty() -> IO[str]:
+    """The controlling terminal, for talking to the user when stdin is a pipe."""
+    return open("/dev/tty")
+
+
+def _tty_stdin() -> IO[str] | None:
+    """A terminal handle to give a child process (the command to run, or
+    $EDITOR) as stdin when ours is a spent pipe; None when stdin already is
+    a terminal or there is no terminal at all."""
+    if sys.stdin.isatty():
+        return None
+    try:
+        return _open_tty()
+    except OSError:
+        return None
 
 
 def _ask(prompt: str) -> str:
     # The prompt goes to stderr (like the command preview above it) so it
     # stays visible when stdout is redirected, e.g. `qp -a ... > answer.md`.
     print(prompt, end="", file=sys.stderr, flush=True)
-    return input()
+    try:
+        return input()
+    except EOFError:
+        if sys.stdin.isatty():
+            raise  # Ctrl-D at the prompt: that is the answer
+        # `git diff | qp -e …`: stdin was the piped prompt and is exhausted,
+        # so the answer has to come from the terminal itself.
+        try:
+            tty = _open_tty()
+        except OSError:
+            raise EOFError from None
+        with tty:
+            line = tty.readline()
+        if not line:
+            raise EOFError from None
+        return line.rstrip("\n")
+
+
+def _visible(text: str) -> str:
+    """Text as shown before a confirmation. Control and other invisible
+    characters (escape sequences, \\r, bidi overrides) are spelled out, so a
+    reply can't make the terminal display something else than what will run."""
+    return "".join(
+        c
+        if c in "\n\t" or c.isprintable()
+        else c.encode("unicode_escape").decode("ascii")
+        for c in text
+    )
 
 
 def _confirm(prompt: str) -> bool:
@@ -34,9 +79,20 @@ def _truncate(text: str, limit: int = _MAX_OUTPUT_CHARS) -> str:
     return text[:limit] + "\n...[truncated]"
 
 
+def _truncate_middle(text: str, limit: int = _MAX_OUTPUT_CHARS) -> str:
+    """Keep the start and — mostly — the end of a command's output: errors
+    and summaries are at the bottom, the top says what was running."""
+    if len(text) <= limit:
+        return text
+    head = limit // 4
+    tail = limit - head
+    dropped = len(text) - limit
+    return f"{text[:head]}\n...[{dropped} characters truncated]...\n{text[-tail:]}"
+
+
 def run_shell(args: dict) -> str:
     command = args.get("command", "")
-    print(f"\n\033[1;32m$ {command}\033[0m", file=sys.stderr)
+    print(f"\n\033[1;32m$ {_visible(command)}\033[0m", file=sys.stderr)
     if not _confirm("Run this command? [Y/n] "):
         return "User declined to run this command."
     try:
@@ -51,7 +107,7 @@ def run_shell(args: dict) -> str:
     except subprocess.TimeoutExpired:
         return "Error: command timed out after 120s."
     output = (result.stdout + result.stderr).strip()
-    output = _truncate(output)
+    output = _truncate_middle(output)
     return output or f"(exit code {result.returncode}, no output)"
 
 
@@ -68,7 +124,10 @@ def read_file(args: dict) -> str:
 def write_file(args: dict) -> str:
     path = Path(args.get("path", "")).expanduser()
     content = args.get("content", "")
-    print(f"\n\033[1;33m→ write:\033[0m {path} ({len(content)} chars)", file=sys.stderr)
+    print(
+        f"\n\033[1;33m→ write:\033[0m {_visible(str(path))} ({len(content)} chars)",
+        file=sys.stderr,
+    )
     if not _confirm("Write this file? [Y/n] "):
         return "User declined to write this file."
     try:
@@ -169,7 +228,7 @@ def execute_tool_call(name: str, arguments_json: str) -> str:
         return f"Error: unknown tool '{name}'."
     try:
         args = json.loads(arguments_json) if arguments_json else {}
-    except json.JSONDecodeError:
+    except json.JSONDecodeError, TypeError:
         return "Error: invalid arguments JSON."
     try:
         return fn(args)

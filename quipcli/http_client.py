@@ -12,17 +12,20 @@ from .db import _served_model, _UsageStats
 _RETRIABLE_STATUSES = {429, 500, 502, 503, 529}
 _RETRY_WAITS = (1, 2, 4)  # seconds between attempts (4 attempts total)
 _MAX_RETRY_AFTER = 30  # cap on a server-requested Retry-After, in seconds
+_DEFAULT_TIMEOUT = 30  # socket timeout, in seconds (streamed calls)
 
 
 class _APIStatusError(Exception):
     """Non-transient HTTP error from the API — retries exhausted or pointless."""
 
 
-def _open_connection(parsed) -> http.client.HTTPConnection:
+def _open_connection(
+    parsed, timeout: int = _DEFAULT_TIMEOUT
+) -> http.client.HTTPConnection:
     if parsed.scheme == "http":
-        return http.client.HTTPConnection(parsed.netloc, timeout=30)
+        return http.client.HTTPConnection(parsed.netloc, timeout=timeout)
     return http.client.HTTPSConnection(
-        parsed.netloc, context=constants._SSL_CTX, timeout=30
+        parsed.netloc, context=constants._SSL_CTX, timeout=timeout
     )
 
 
@@ -40,11 +43,15 @@ def _retry_after(resp: http.client.HTTPResponse, default: int) -> int:
     return min(max(value, default), _MAX_RETRY_AFTER)
 
 
-def _post_json(url: str, body: str, api_key: str) -> http.client.HTTPResponse:
+def _post_json(
+    url: str, body: str, api_key: str, timeout: int = _DEFAULT_TIMEOUT
+) -> http.client.HTTPResponse:
     """POST with retry/backoff on connection errors and transient HTTP statuses.
 
     Raises ConnectionError when the endpoint is unreachable (fallback-worthy),
-    _APIStatusError when the API answered with a non-200 status.
+    _APIStatusError when the API answered with a non-200 status — or accepted
+    the request and then stayed silent past `timeout`: the model may well be
+    working (and billing), so that is neither retried nor sent to Ollama.
     """
     parsed = urlparse(url)
     headers = {"Content-Type": "application/json"}
@@ -53,14 +60,26 @@ def _post_json(url: str, body: str, api_key: str) -> http.client.HTTPResponse:
     last_error = ""
     status_error = False
     for wait in (*_RETRY_WAITS, None):
+        resp = None
+        conn = None
         try:
-            conn = _open_connection(parsed)
+            conn = _open_connection(parsed, timeout)
             conn.request("POST", _request_target(parsed), body, headers)
-            resp = conn.getresponse()
         except OSError as e:
             last_error = f"Connection error: {e}"
             status_error = False
-            resp = None
+            conn = None
+        if conn is not None:
+            try:
+                resp = conn.getresponse()
+            except TimeoutError:
+                raise _APIStatusError(
+                    f"no response after {timeout}s (the request was sent; "
+                    "not retried to avoid paying for it twice)"
+                ) from None
+            except OSError as e:
+                last_error = f"Connection error: {e}"
+                status_error = False
         if resp is not None:
             if resp.status == 200:
                 return resp
@@ -105,6 +124,7 @@ def _pick_ollama_model(models: list[str], cfg: dict) -> str:
 def _ollama_fallback(
     body_dict: dict,
     reason: str,
+    timeout: int = _DEFAULT_TIMEOUT,
 ) -> tuple[http.client.HTTPResponse, str] | None:
     models = _ollama_models()
     if not models:
@@ -125,7 +145,9 @@ def _ollama_fallback(
         ]
     body = json.dumps(fallback)
     try:
-        resp = _post_json(f"{constants._OLLAMA_URL}/v1/chat/completions", body, "")
+        resp = _post_json(
+            f"{constants._OLLAMA_URL}/v1/chat/completions", body, "", timeout
+        )
         return resp, model
     except (ConnectionError, _APIStatusError) as e:
         print(f"Error: Ollama fallback failed: {e}", file=sys.stderr)
@@ -138,6 +160,7 @@ def _make_request(
     stream: bool,
     include_usage: bool = False,
     extra: dict | None = None,
+    timeout: int = _DEFAULT_TIMEOUT,
 ) -> tuple[http.client.HTTPResponse, str]:
     """Returns (response, model actually used — may differ on Ollama fallback).
 
@@ -153,7 +176,7 @@ def _make_request(
     is_local = urlparse(constants._API_URL).scheme == "http"
 
     if not constants._API_KEY and not is_local:
-        result = _ollama_fallback(body_dict, "no API key configured")
+        result = _ollama_fallback(body_dict, "no API key configured", timeout)
         if result:
             return result
         print(
@@ -164,12 +187,15 @@ def _make_request(
         sys.exit(1)
 
     try:
-        return _post_json(constants._API_URL, body, constants._API_KEY), model
+        return (
+            _post_json(constants._API_URL, body, constants._API_KEY, timeout),
+            model,
+        )
     except _APIStatusError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
     except ConnectionError as e:
-        result = _ollama_fallback(body_dict, "provider unreachable")
+        result = _ollama_fallback(body_dict, "provider unreachable", timeout)
         if result:
             return result
         print(f"Error: {e}", file=sys.stderr)
@@ -199,7 +225,10 @@ class _MarkdownAnsiRenderer:
         self._in_bold = False
         self._in_blockquote = False
 
-    def _render_text(self, text: str) -> str:
+    def _render_text(self, text: str, final: bool = True) -> str:
+        """With `final=False`, stop at the first character whose meaning
+        depends on text not received yet (a `*` that may become `**`, a fence
+        whose info string is incomplete…) and leave it in `_carry`."""
         out: list[str] = []
         i = 0
         while i < len(text):
@@ -227,7 +256,18 @@ class _MarkdownAnsiRenderer:
                 j = i
                 while j < len(text) and text[j] == "`":
                     j += 1
+                if not final and j == len(text):
+                    self._carry = text[i:]
+                    break
                 tick_count = j - i
+                if (
+                    not final
+                    and tick_count >= 3
+                    and not self._in_fenced_code
+                    and "\n" not in text[j:]
+                ):
+                    self._carry = text[i:]
+                    break
                 if tick_count >= 3:
                     if self._in_heading:
                         out.append(self._RESET)
@@ -266,6 +306,10 @@ class _MarkdownAnsiRenderer:
                 self._line_leading_spaces = 4
                 i += 1
                 continue
+
+            if not final and self._is_ambiguous(text, i):
+                self._carry = text[i:]
+                break
 
             if self._line_start and ch in "-*+" and text[i + 1 : i + 2] == " ":
                 out.append(self._LIST_MARKER)
@@ -343,7 +387,21 @@ class _MarkdownAnsiRenderer:
             i += 1
         return "".join(out)
 
+    def _is_ambiguous(self, text: str, i: int) -> bool:
+        """Outside a fence: does text[i:] end before we can tell what it is?"""
+        rest = text[i:]
+        if rest == "*":
+            return True
+        return self._line_start and bool(re.fullmatch(r"[-+]|#{1,6}|\d+[.)]?", rest))
+
+    def feed(self, chunk: str) -> str:
+        """Streaming counterpart of render(): returns everything that can
+        already be styled, without waiting for the end of the line."""
+        text, self._carry = self._carry + chunk, ""
+        return self._render_text(text, final=False)
+
     def render(self, chunk: str) -> str:
+        """Render complete lines only; the rest waits for finish()."""
         if not chunk:
             return ""
         text = self._carry + chunk
@@ -428,12 +486,21 @@ def call_llm_streaming(
     stream_error: str | None = None
     finish_reason: str | None = None
     served: str | None = None
-    while line := resp.readline():
+    done = False
+    while True:
+        try:
+            line = resp.readline()
+        except (OSError, http.client.HTTPException) as e:
+            stream_error = f"connection lost mid-reply: {e or type(e).__name__}"
+            break
+        if not line:
+            break
         text = line.decode(errors="replace").strip()
         if not text.startswith("data: "):
             continue
         payload = text[6:]
         if payload == "[DONE]":
+            done = True
             break
         try:
             chunk = json.loads(payload)
@@ -463,13 +530,13 @@ def call_llm_streaming(
                     in_reasoning = False
                 if delta:
                     if echo:
-                        rendered = renderer.render(delta) if renderer else delta
+                        rendered = renderer.feed(delta) if renderer else delta
                         print(rendered, end="", flush=True)
                     parts.append(delta)
             if collect_usage and "usage" in chunk:
                 usage_data = chunk["usage"]
-        except json.JSONDecodeError, AttributeError, IndexError:
-            pass
+        except json.JSONDecodeError, AttributeError, LookupError, TypeError:
+            pass  # malformed chunk: skip it, keep the stream
     if in_reasoning:
         print(f"{reset}\n", file=sys.stderr, flush=True)
     if renderer:
@@ -480,9 +547,14 @@ def call_llm_streaming(
         print()
     if stream_error:
         print(f"Error: {stream_error}", file=sys.stderr)
+        if not echo:
+            # -e: half a command is not the command. Never offer it to run.
+            sys.exit(1)
     elif not parts:
         reason = f" (finish_reason: {finish_reason})" if finish_reason else ""
         print(f"Warning: the model returned no content{reason}.", file=sys.stderr)
+    elif finish_reason == "length" or not (done or finish_reason):
+        print("Warning: the reply is incomplete (cut off).", file=sys.stderr)
     stats = None
     if collect_usage and usage_data:
         real, routed_from = _served_model(model, served)

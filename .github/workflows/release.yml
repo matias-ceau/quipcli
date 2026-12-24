@@ -1,0 +1,63 @@
+# Publishes the files attached to an existing GitHub release to PyPI, with
+# trusted publishing (no token stored anywhere). Manual only: a PyPI upload
+# can never be replaced, so nothing here runs on a push or a tag.
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag, e.g. v0.6.0"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download the release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern '*.whl' --pattern '*.tar.gz'
+          version="${TAG#v}"
+          test -f "dist/quipcli-$version-py3-none-any.whl"
+          test -f "dist/quipcli-$version.tar.gz"
+          test "$(ls dist | wc -l)" -eq 2
+
+      - uses: astral-sh/setup-uv@v4
+
+      - name: Install the wheel and run it
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          test "$(uvx --python 3.14 --from dist/*.whl qp --version)" = "qp ${TAG#v}"
+          uvx twine check --strict dist/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/quipcli/
+    permissions:
+      id-token: write # trusted publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
