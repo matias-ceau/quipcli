@@ -16,12 +16,18 @@ _BASH = r"""# quipcli raw-line integration — eval "$(qp --shell-init bash)"
 # Everything after ` | `, ` && `, ` > ` or ` >> ` stays ordinary shell
 # (QP_RAW_PIPES=0 turns that off: the whole rest of the line is the prompt).
 _qp_raw_rewrite() {
-  local line=$READLINE_LINE lead='' rest body tail='' sep cut
+  local line=$READLINE_LINE lead='' rest body tail='' sep cut open
   if [[ $line =~ ^[[:space:]]*qp[[:space:]]+(.*)$ ]]; then
     rest=${BASH_REMATCH[1]}
   elif [[ $line == *'| qp '* ]]; then
     lead="${line%%| qp *}| "
     rest=${line#*| qp }
+    # `git commit -m "a | qp b's"`: that qp is inside a string, not a command.
+    open=$lead
+    while [[ $open =~ ^[^\"\']*(\"[^\"]*\"|\'[^\']*\')(.*)$ ]]; do
+      open=${BASH_REMATCH[2]}
+    done
+    [[ $open == *[\"\']* ]] && return 0
   else
     return 0
   fi
@@ -100,6 +106,13 @@ def _split_raw(line: str, parser: argparse.ArgumentParser) -> list[str]:
         if flag in ("-", "--"):
             break
         argv.append(flag)
+        if not flag.startswith("--"):
+            # Grouped short flags (`-qm haiku`): the first one that takes a
+            # value takes the rest of the group, or else the next word.
+            for i, letter in enumerate(flag[1:], 1):
+                if f"-{letter}" in required:
+                    flag = f"-{letter}" if i == len(flag) - 1 else ""
+                    break
         if flag not in required and flag not in optional:
             continue
         while pos < len(line) and line[pos].isspace():

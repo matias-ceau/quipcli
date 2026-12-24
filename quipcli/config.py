@@ -76,4 +76,6 @@ def _model_source() -> str:
     return "default"
 
 
+# Import-time snapshot, kept for importers of `quipcli.DEFAULT_MODEL`; the CLI
+# itself resolves the default on every build_parser() call.
 DEFAULT_MODEL = _resolve_default_model()

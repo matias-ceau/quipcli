@@ -9,6 +9,8 @@ qp — quick reference
   qp -e update all cargo bins          generate + confirm + run a shell command
   qp -c write a merge sort             generate code to stdout
   qp -a find and fix the failing test  agent mode: multi-turn tool-calling loop
+                                        (asks before commands and writes, NOT
+                                        before reading files: see --docs, SECURITY)
   qp -a --no-web ...                   agent mode without hosted web search/fetch
   qp -m anthropic/claude-3 ...         use a specific model
   qp -m openrouter/auto-beta ...       Auto Router: picks a model per-prompt
@@ -274,6 +276,27 @@ AGENT MODE (-a)
     The system prompt for this mode is agent_system_prompt in config.json,
     seeded like chat/execute/code_system_prompt — edit with --config-edit
     (-t for the picker).
+
+SECURITY (-e, -a)
+    There is no sandbox: an accepted command runs in your shell, in the
+    current directory, with your user's rights. Read it first — Enter
+    means yes.
+
+      -e               one shell command, confirmed [Y/n/e/r] every time.
+      -a run_shell     confirmed [Y/n] every time; output goes to the model.
+      -a write_file    confirmed [Y/n] every time; replaces the file. The
+                       prompt shows the path and size, not the content.
+      -a read_file     NOT confirmed: any file your user can read may be
+                       sent to the model (first 16,000 characters).
+      -a web tools     NOT confirmed, run by OpenRouter; --no-web disables.
+      chat, -c         execute nothing.
+
+    No option skips a confirmation; without a terminal the answer is no.
+    Control and invisible characters in a command are spelled out. If the
+    connection fails mid-reply, -e exits instead of proposing half a
+    command; a reply that merely looks cut off gives a warning.
+    A file or web page read by -a can contain text meant to mislead the
+    model: do not use -a where files it must not see are readable.
 
 MODEL ROUTING
     -m/--model passes its argument straight through to the API, so

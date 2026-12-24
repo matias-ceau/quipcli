@@ -128,6 +128,21 @@ def _db_conn() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+_warned_not_saved = False
+
+
+def _warn_not_saved(error: Exception) -> None:
+    """One line per process: losing history must not break the reply, but it
+    must not be silent either (-f, -S and --cost depend on it)."""
+    global _warned_not_saved
+    if not _warned_not_saved:
+        print(
+            f"Warning: history not saved ({constants._HISTORY_DB}): {error}",
+            file=sys.stderr,
+        )
+        _warned_not_saved = True
+
+
 def _record_usage(stats: _UsageStats, mode: str) -> None:
     try:
         with _db_conn() as conn:
@@ -143,8 +158,8 @@ def _record_usage(stats: _UsageStats, mode: str) -> None:
                     mode,
                 ),
             )
-    except sqlite3.Error, OSError:
-        pass
+    except (sqlite3.Error, OSError) as e:
+        _warn_not_saved(e)
 
 
 def _record_message(
@@ -175,8 +190,8 @@ def _record_message(
                     mode,
                 ),
             )
-    except sqlite3.Error, OSError:
-        pass
+    except (sqlite3.Error, OSError) as e:
+        _warn_not_saved(e)
 
 
 # ── Sessions ──────────────────────────────────────────────────────────────────
@@ -245,20 +260,30 @@ def _name_from_prompt(text: str) -> str:
 
 def _text_of(content: str) -> str:
     """Plain text of a stored message (multimodal content is a JSON list)."""
-    try:
-        parsed = json.loads(content)
-    except json.JSONDecodeError, ValueError:
+    parts = _stored_parts(content)
+    if parts is None:
         return content
-    if isinstance(parsed, list):
-        return " ".join(
-            p.get("text", "")
-            for p in parsed
-            if isinstance(p, dict) and p.get("type") == "text"
-        )
-    return content
+    return " ".join(p.get("text", "") for p in parts if p["type"] == "text")
 
 
 _MEDIA_KINDS = {"image_url": "image", "video_url": "video", "input_audio": "audio"}
+_PART_TYPES = {"text", "file", *_MEDIA_KINDS}
+
+
+def _stored_parts(content: str) -> list[dict] | None:
+    """The content parts of a stored multimodal message; None for plain text
+    — including text that merely happens to be a JSON list (a `-c` reply)."""
+    try:
+        parsed = json.loads(content)
+    except ValueError:
+        return None
+    if (
+        isinstance(parsed, list)
+        and parsed
+        and all(isinstance(p, dict) and p.get("type") in _PART_TYPES for p in parsed)
+    ):
+        return parsed
+    return None
 
 
 def _strip_media(content: str | list) -> str | list:
@@ -330,16 +355,13 @@ def _get_session_messages(session_id: str, limit: int | None = None) -> list[dic
     rows.reverse()
     result = []
     for role, content in rows:
-        try:
-            parsed = json.loads(content)
-            if isinstance(parsed, list):
-                # _strip_media: rows written before attachments were dropped
-                # at record time still hold base64 — never replay it.
-                result.append({"role": role, "content": _strip_media(parsed)})
-                continue
-        except json.JSONDecodeError, ValueError:
-            pass
-        result.append({"role": role, "content": content})
+        # Only prompts can be multimodal. _strip_media: rows written before
+        # attachments were dropped at record time still hold base64 — never
+        # replay it.
+        parts = _stored_parts(content) if role == "user" else None
+        result.append(
+            {"role": role, "content": _strip_media(parts) if parts else content}
+        )
     return _trim_history(result, limit)
 
 
@@ -415,8 +437,8 @@ def _set_current_session(session_id: str) -> None:
     try:
         with _db_conn() as conn:
             _mark_current(conn, session_id)
-    except sqlite3.Error, OSError:
-        pass
+    except (sqlite3.Error, OSError) as e:
+        _warn_not_saved(e)
 
 
 def _find_session(ref: str) -> tuple[str, str] | None:
@@ -514,8 +536,8 @@ def _save_session(session: _Session, prompt_text: str) -> None:
                 )
                 session.is_new = False
             _mark_current(conn, session.id)
-    except sqlite3.Error, OSError:
-        pass
+    except (sqlite3.Error, OSError) as e:
+        _warn_not_saved(e)
 
 
 def _fresh_session(name: str | None = None) -> _Session:

@@ -4524,3 +4524,266 @@ class TestLazyImports:
     def test_importing_quipcli_does_not_import_prompt_toolkit(self):
         code = "import sys, quipcli; sys.exit('prompt_toolkit' in sys.modules)"
         assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+# ── Streaming markdown (feed) — issue #5 ─────────────────────────────────────
+
+
+class TestMarkdownFeed:
+    DOC = (
+        "# Title\n\nSome **bold** and `code` text, 2 * 3 * 4.\n"
+        "- item one\n* item two\n+ three\n12. numbered\n3) other\n1999 was fine\n"
+        "> quoted **bold**\n#hashtag\n####### seven\n-dash\n**start** bold\n"
+        "```python\nx = [1]  # comment\n- not a list\n`tick`\n```\n"
+        "````md\n```\ninner\n```\n````\n  ``two`` ticks\nlast *"
+    )
+
+    def _renderer(self):
+        return quipcli.http_client._MarkdownAnsiRenderer()
+
+    @pytest.mark.parametrize("size", [1, 2, 3, 7, 1000])
+    def test_any_chunking_renders_like_the_whole_text(self, size):
+        whole = self._renderer()
+        expected = whole.render(self.DOC) + whole.finish()
+        r = self._renderer()
+        chunks = [self.DOC[i : i + size] for i in range(0, len(self.DOC), size)]
+        assert "".join(map(r.feed, chunks)) + r.finish() == expected
+
+    def test_words_appear_before_the_newline(self):
+        r = self._renderer()
+        assert [r.feed(t) for t in ("one ", "two ", "three")] == [
+            "one ",
+            "two ",
+            "three",
+        ]
+
+    @pytest.mark.parametrize("tail", ["*", "-", "#", "12", "12.", "```py", "`"])
+    def test_only_an_ambiguous_tail_is_held(self, tail):
+        r = self._renderer()
+        assert r.feed("done\n" + tail) == "done\n"
+        assert r._carry == tail
+
+    def test_streaming_call_prints_each_token_without_a_newline(self, mock_http):
+        lines = [
+            b'data: {"choices":[{"delta":{"content":"one "}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"two"}}]}\n',
+            b"data: [DONE]\n",
+        ]
+        mock_http(MockHTTPResponse(200, b"", lines))
+        with (
+            patch("quipcli.http_client._use_markdown_rendering", return_value=True),
+            patch("builtins.print") as out,
+        ):
+            quipcli.call_llm_streaming([{"role": "user", "content": "x"}], "m")
+        assert [c.args for c in out.call_args_list if c.args] == [("one ",), ("two",)]
+
+
+# ── Malformed or interrupted replies — issue #9 ──────────────────────────────
+
+
+class TestBrokenReplies:
+    MSGS: ClassVar = [{"role": "user", "content": "x"}]
+    TOKEN = b'data: {"choices":[{"delta":{"content":"rm -rf /tmp/a"}}]}\n'
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b"[1]",
+            b"null",
+            b"<html>",
+            b'{"choices":[{"finish_reason":"stop"}]}',
+            b'{"choices":[{"message":null}]}',
+            b'{"choices":{"a":1}}',
+        ],
+    )
+    def test_agent_step_exits_with_a_message(self, mock_http, capsys, body):
+        mock_http(MockHTTPResponse(200, body))
+        with pytest.raises(SystemExit) as exc:
+            quipcli.run_agent_loop(list(self.MSGS), "m")
+        assert exc.value.code == 1
+        assert "Error: " in capsys.readouterr().err
+
+    def test_agent_step_connection_lost(self, mock_http, capsys):
+        resp = MockHTTPResponse(200, b"")
+        mock_http(resp)
+        with (
+            patch.object(resp, "read", side_effect=TimeoutError("timed out")),
+            pytest.raises(SystemExit),
+        ):
+            quipcli.run_agent_loop(list(self.MSGS), "m")
+        assert "connection lost mid-reply: timed out" in capsys.readouterr().err
+
+    def test_agent_survives_a_malformed_tool_call(self, mock_http):
+        replies = [
+            {"tool_calls": [{"type": "function"}]},
+            {"tool_calls": [{"function": {"name": "read_file", "arguments": {}}}]},
+            {"content": "answer"},
+        ]
+        conn = MagicMock()
+        conn.getresponse.side_effect = [
+            MockHTTPResponse(200, json.dumps({"choices": [{"message": m}]}).encode())
+            for m in replies
+        ]
+        with (
+            patch("http.client.HTTPSConnection", return_value=conn),
+            patch("quipcli.constants._API_KEY", "key"),
+        ):
+            text, _ = quipcli.run_agent_loop(list(self.MSGS), "m")
+        assert text == "answer"
+
+    @pytest.mark.parametrize("chunk", [b'{"choices":{"a":1}}', b"[1]", b"3"])
+    def test_malformed_chunk_is_skipped(self, mock_http, chunk):
+        lines = [b"data: " + chunk + b"\n", self.TOKEN, b"data: [DONE]\n"]
+        mock_http(MockHTTPResponse(200, b"", lines))
+        text, _ = quipcli.call_llm_streaming(self.MSGS, "m")
+        assert text == "rm -rf /tmp/a"
+
+    def _lost(self, mock_http):
+        resp = MockHTTPResponse(200, b"")
+        mock_http(resp)
+        return patch.object(
+            resp, "readline", side_effect=[self.TOKEN, ConnectionResetError("reset")]
+        )
+
+    def test_connection_lost_mid_stream_keeps_the_partial_answer(
+        self, mock_http, capsys
+    ):
+        with self._lost(mock_http):
+            text, _ = quipcli.call_llm_streaming(self.MSGS, "m")
+        assert text == "rm -rf /tmp/a"
+        assert "connection lost mid-reply" in capsys.readouterr().err
+
+    def test_partial_command_is_never_offered(self, mock_http):
+        with self._lost(mock_http), pytest.raises(SystemExit) as exc:
+            quipcli.call_llm_streaming(self.MSGS, "m", echo=False)
+        assert exc.value.code == 1
+
+    @pytest.mark.parametrize(
+        "end,warned",
+        [
+            ([], True),
+            ([b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n'], True),
+            ([b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n'], False),
+            ([b"data: [DONE]\n"], False),
+        ],
+    )
+    def test_cut_off_reply_is_reported(self, mock_http, capsys, end, warned):
+        mock_http(MockHTTPResponse(200, b"", [self.TOKEN, *end]))
+        quipcli.call_llm_streaming(self.MSGS, "m", echo=False)
+        assert ("reply is incomplete" in capsys.readouterr().err) is warned
+
+
+# ── Default model resolved per parser — issue #16 ────────────────────────────
+
+
+class TestDefaultModelIsLive:
+    def test_parser_follows_the_environment(self, monkeypatch):
+        monkeypatch.setenv("LLM_CMD_MODEL", "first/model")
+        assert build_parser().parse_args([]).model == "first/model"
+        monkeypatch.setenv("LLM_CMD_MODEL", "second/model")
+        assert build_parser().parse_args([]).model == "second/model"
+
+    def test_parser_follows_the_config_file(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("LLM_CMD_MODEL", raising=False)
+        cfg = tmp_path / "config.json"
+        monkeypatch.setattr(quipcli.constants, "_CONFIG_FILE", cfg)
+        cfg.write_text('{"default_model": "from/config"}')
+        assert build_parser().parse_args([]).model == "from/config"
+
+
+# ── History write failures — issue #15 ───────────────────────────────────────
+
+
+class TestHistoryWriteFailure:
+    def test_warns_once_and_does_not_raise(self, monkeypatch, tmp_path, capsys):
+        db = tmp_path / "history.db"
+        db.write_text("this is not a database, sqlite will refuse it" * 50)
+        monkeypatch.setattr(quipcli.constants, "_DATA_DIR", tmp_path)
+        monkeypatch.setattr(quipcli.constants, "_HISTORY_DB", db)
+        monkeypatch.setattr(quipcli.db, "_warned_not_saved", False)
+        quipcli._record_usage(_UsageStats(model="m"), "chat")
+        quipcli._record_message("abc123", "user", "hi", None, None, "chat")
+        err = capsys.readouterr().err
+        assert err.count("Warning: history not saved") == 1
+        assert str(db) in err
+
+
+# ── Review of the quick-followup branch ──────────────────────────────────────
+
+
+class TestJsonListHistory:
+    """`qp -c` can answer with a JSON array: it must come back as text."""
+
+    @pytest.fixture(autouse=True)
+    def _db(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(quipcli.constants, "_DATA_DIR", tmp_path)
+        monkeypatch.setattr(quipcli.constants, "_HISTORY_DB", tmp_path / "h.db")
+
+    @pytest.mark.parametrize("reply", ['[{"name": "x"}]', "[1, 2]", "[]"])
+    def test_reply_stays_text(self, reply):
+        session = quipcli.db._fresh_session("s")
+        quipcli._save_session(session, "p")
+        quipcli._record_message(session.id, "user", reply, None, None, "code")
+        quipcli._record_message(session.id, "assistant", reply, "m", None, "code")
+        assert [m["content"] for m in quipcli._get_session_messages(session.id)] == [
+            reply,
+            reply,
+        ]
+        assert quipcli._list_sessions()[0]["first_prompt"] == reply
+
+
+class TestReviewQuickFollowup:
+    def test_note_is_merged_into_a_multimodal_user_turn(self):
+        image = {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}}
+        msgs = [{"role": "note", "content": "n"}, {"role": "user", "content": [image]}]
+        assert quipcli.turn._for_request(msgs) == [
+            {"role": "user", "content": [{"type": "text", "text": "n"}, image]}
+        ]
+
+    def test_ctrl_d_on_a_terminal_is_not_asked_twice(self):
+        with (
+            patch("builtins.input", side_effect=EOFError),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("quipcli.tools._open_tty") as tty,
+            pytest.raises(EOFError),
+        ):
+            quipcli.tools._ask("Run? ")
+        tty.assert_not_called()
+
+    def test_grouped_short_flags_in_a_raw_line(self):
+        split = quipcli.shellinit._split_raw
+        parser = build_parser()
+        assert split("-qm haiku what's up", parser) == (
+            ["-qm", "haiku", "--", "what's", "up"]
+        )
+        assert split("-mhaiku what's up", parser) == ["-mhaiku", "--", "what's", "up"]
+        assert split("-qe list it's files", parser)[:2] == ["-qe", "--"]
+
+    @pytest.mark.parametrize(
+        "line,rewritten",
+        [
+            ('git commit -m "a | qp what\'s up"', False),
+            ("echo 'a | qp b; c'", False),
+            ("echo \"it's\" | qp what's up", True),
+        ],
+    )
+    def test_hook_leaves_qp_inside_a_string_alone(self, line, rewritten):
+        out = TestShellInit()._rewrite(line)
+        assert (out != line) is rewritten
+
+    def test_invisible_characters_are_shown_before_confirming(self, capsys):
+        with patch("quipcli.execute._ask", return_value="n"):
+            quipcli.execute.run_confirmed("rm -rf ~ #\r\x1b[2Kls\u202e é", "p")
+        assert "$ rm -rf ~ #\\r\\x1b[2Kls\\u202e é" in capsys.readouterr().err
+
+
+class TestBadEditor:
+    """Issue #8: $EDITOR is never run by a shell, and a bad one isn't fatal."""
+
+    @pytest.mark.parametrize("editor", ["/nonexistent; touch pwned", "vi 'unclosed"])
+    def test_command_is_kept(self, monkeypatch, tmp_path, capsys, editor):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("EDITOR", editor)
+        assert quipcli._edit_in_editor("ls", "p") == "ls"
+        assert "cannot run $EDITOR" in capsys.readouterr().err
+        assert not (tmp_path / "pwned").exists()

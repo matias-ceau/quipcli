@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .tools import _ask, _tty_stdin
+from .tools import _ask, _tty_stdin, _visible
 
 
 def _run_attached(argv: list[str] | str, shell: bool = False) -> int:
@@ -20,6 +20,15 @@ def _run_attached(argv: list[str] | str, shell: bool = False) -> int:
         return subprocess.run(argv, check=False, **kwargs).returncode
     with tty:
         return subprocess.run(argv, check=False, stdin=tty, **kwargs).returncode
+
+
+def _open_editor(path: str) -> None:
+    """Open `path` in $EDITOR (split like a shell would, never run by one)."""
+    editor = os.environ.get("EDITOR") or "vi"
+    try:
+        _run_attached([*shlex.split(editor), path])
+    except (OSError, ValueError) as e:
+        print(f"Error: cannot run $EDITOR ({editor}): {e}", file=sys.stderr)
 
 
 def _strip_fences(command: str) -> str:
@@ -36,7 +45,6 @@ def _strip_fences(command: str) -> str:
 
 
 def _edit_in_editor(command: str, prompt: str) -> str:
-    editor = os.environ.get("EDITOR", "vi")
     sep = "─" * 48
     prompt_lines = "\n".join(f"# {l}" for l in prompt.splitlines()) or "# (empty)"
     header = (
@@ -48,7 +56,7 @@ def _edit_in_editor(command: str, prompt: str) -> str:
         f.write(header + command + "\n")
         tmpfile = f.name
     try:
-        _run_attached([*shlex.split(editor), tmpfile])
+        _open_editor(tmpfile)
         lines = Path(tmpfile).read_text().splitlines()
         return "\n".join(l for l in lines if not l.startswith("#")).strip()
     finally:
@@ -58,12 +66,11 @@ def _edit_in_editor(command: str, prompt: str) -> str:
 def _edit_text_value(current: str) -> str:
     """Open $EDITOR on a plain text value (no comment header/stripping —
     unlike _edit_in_editor, which is specific to shell-command editing)."""
-    editor = os.environ.get("EDITOR", "vi")
     with tempfile.NamedTemporaryFile(suffix=".txt", mode="w", delete=False) as f:
         f.write(current)
         tmpfile = f.name
     try:
-        _run_attached([*shlex.split(editor), tmpfile])
+        _open_editor(tmpfile)
         return Path(tmpfile).read_text().strip()
     finally:
         os.unlink(tmpfile)
@@ -105,7 +112,7 @@ def confirm_command(
         if not command:
             print("Error: no command to run.", file=sys.stderr)
             return _Outcome(command, None, edited)
-        print(f"\n\033[1;32m$ {command}\033[0m", file=sys.stderr)
+        print(f"\n\033[1;32m$ {_visible(command)}\033[0m", file=sys.stderr)
         try:
             choice = _ask(f"Run this command? {choices} ").strip().lower()
             if choice == "r" and revise:

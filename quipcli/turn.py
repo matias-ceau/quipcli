@@ -50,25 +50,24 @@ def _follow_limit(cfg: dict) -> int | None:
     return value if isinstance(value, int) else constants.FOLLOW_HISTORY
 
 
+def _parts(content: str | list[dict]) -> list[dict]:
+    return [{"type": "text", "text": content}] if isinstance(content, str) else content
+
+
 def _for_request(messages: list[dict]) -> list[dict]:
     """Session history as API messages: a command-result `note` becomes user
-    text, and consecutive user texts are merged — providers expect user and
+    text, and consecutive user messages are merged — providers expect user and
     assistant turns to alternate."""
     out: list[dict] = []
     for message in messages:
         role = "user" if message["role"] == "note" else message["role"]
         content = message["content"]
         last = out[-1] if out else None
-        if (
-            last
-            and role == "user"
-            and last["role"] == "user"
-            and isinstance(content, str)
-        ):
-            if isinstance(last["content"], str):
+        if last and role == "user" and last["role"] == "user":
+            if isinstance(last["content"], str) and isinstance(content, str):
                 last["content"] = f"{last['content']}\n\n{content}"
             else:
-                last["content"] = [*last["content"], {"type": "text", "text": content}]
+                last["content"] = [*_parts(last["content"]), *_parts(content)]
             continue
         out.append({"role": role, "content": content})
     return out

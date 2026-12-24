@@ -3,7 +3,7 @@ import importlib.util
 import sys
 
 from . import constants
-from .config import DEFAULT_MODEL
+from .config import _resolve_default_model
 from .db import _UsageStats
 from .models import _load_models
 from .multimodal import _build_user_content
@@ -27,6 +27,7 @@ def _package_version() -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    default_model = _resolve_default_model()
     parser = argparse.ArgumentParser(
         prog="qp",
         description="Ask questions or run AI-generated shell commands — no quotes needed.",
@@ -78,9 +79,9 @@ def build_parser() -> argparse.ArgumentParser:
     model_arg = parser.add_argument(
         "-m",
         "--model",
-        default=DEFAULT_MODEL,
+        default=default_model,
         metavar="MODEL",
-        help=f"Model to use (default: {DEFAULT_MODEL} or $LLM_CMD_MODEL).",
+        help=f"Model to use (default: {default_model} or $LLM_CMD_MODEL).",
     )
     parser.add_argument(
         "-r",

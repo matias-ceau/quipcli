@@ -22,6 +22,7 @@ from .db import (
     _session_info,
     _set_current_session,
 )
+from .execute import _open_editor
 from .models import (
     _check_modality_support,
     _check_reasoning_support,
@@ -126,11 +127,7 @@ def _do_model_set(model: str) -> None:
 
 
 def _do_config_edit() -> None:
-    import shlex
-    import subprocess
-
-    editor = os.environ.get("EDITOR", "vi")
-    subprocess.run([*shlex.split(editor), str(constants._CONFIG_FILE)], check=False)
+    _open_editor(str(constants._CONFIG_FILE))
 
 
 def _do_status() -> None:

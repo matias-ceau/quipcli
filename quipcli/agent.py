@@ -8,6 +8,7 @@ response is the final answer. Hosted server tools (web_search/web_fetch)
 never appear as a tool_call here — OpenRouter resolves those itself before
 replying, so there's nothing for this loop to execute for them."""
 
+import http.client
 import json
 import sys
 
@@ -56,10 +57,20 @@ def _step(messages: list[dict], model: str, extra: dict) -> tuple[dict, dict, st
     resp, used_model = _make_request(
         messages, model, stream=False, extra=extra, timeout=_STEP_TIMEOUT
     )
-    raw = resp.read().decode(errors="replace")
+    try:
+        raw = resp.read().decode(errors="replace")
+    except (OSError, http.client.HTTPException) as e:
+        print(
+            f"Error: connection lost mid-reply: {e or type(e).__name__}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
+        print(f"Error: unexpected API response: {raw[:200]}", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(data, dict):
         print(f"Error: unexpected API response: {raw[:200]}", file=sys.stderr)
         sys.exit(1)
     if "error" in data or not data.get("choices"):
@@ -70,8 +81,15 @@ def _step(messages: list[dict], model: str, extra: dict) -> tuple[dict, dict, st
             file=sys.stderr,
         )
         sys.exit(1)
+    try:
+        message = data["choices"][0]["message"]
+    except LookupError, TypeError:
+        message = None
+    if not isinstance(message, dict):
+        print(f"Error: unexpected API response: {raw[:200]}", file=sys.stderr)
+        sys.exit(1)
     return (
-        data["choices"][0]["message"],
+        message,
         data.get("usage") or {},
         data.get("model") or used_model,
     )
@@ -131,12 +149,12 @@ def run_agent_loop(
             return _finish((message.get("content") or "").strip())
 
         for call in tool_calls:
-            fn = call["function"]
-            result = execute_tool_call(fn["name"], fn.get("arguments", ""))
+            fn = call.get("function") or {}
+            result = execute_tool_call(fn.get("name") or "", fn.get("arguments") or "")
             messages.append(
                 {
                     "role": "tool",
-                    "tool_call_id": call["id"],
+                    "tool_call_id": call.get("id") or "",
                     "content": result,
                 }
             )
