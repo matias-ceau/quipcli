@@ -9,8 +9,9 @@ qp — quick reference
   qp -e update all cargo bins          generate + confirm + run a shell command
   qp -c write a merge sort             generate code to stdout
   qp -a find and fix the failing test  agent mode: multi-turn tool-calling loop
-                                        (asks before commands and writes, NOT
-                                        before reading files: see --docs, SECURITY)
+                                       (asks before commands, writes, and reads
+                                        outside this folder or of likely secrets;
+                                        not before other reads: --docs, SECURITY)
   qp -a --no-web ...                   agent mode without hosted web search/fetch
   qp -m anthropic/claude-3 ...         use a specific model
   qp -m openrouter/auto-beta ...       Auto Router: picks a model per-prompt
