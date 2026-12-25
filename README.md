@@ -162,7 +162,7 @@ qp -a --max-steps 5 --no-web refactor the imports in quipcli/cli.py
 
 Runs a short multi-turn tool-calling loop instead of a single one-shot reply — a couple of autonomous steps for small jobs, not a coding agent — so it can go beyond oneliners: read files, run shell commands, write files, and (unless `--no-web`) search/fetch the web via OpenRouter's hosted `openrouter:web_search`/`openrouter:web_fetch` server tools — those two run entirely on OpenRouter's side, so there's nothing extra to configure or pay for beyond your normal API usage.
 
-`run_shell` and `write_file` always prompt `[Y/n]` before doing anything — same confirm-first posture as `-e`. Declining just tells the model to try another approach; it doesn't abort the run. `read_file` runs without confirmation. A dim `thinking…` line (and the model's reasoning, if any) shows on stderr between steps. If `--max-steps` (default 4) runs out, `qp` makes one last call with tools disabled so the model summarizes what it found. Steps are not streamed, so each may take up to 5 minutes before timing out; a request that was sent but got no answer is never retried (it could be billed twice). Long command output is cut in the middle — the model sees the start and, mostly, the end, where the errors are. The hosted web tools are only sent to OpenRouter — other providers (and the Ollama fallback) would reject them.
+`run_shell` and `write_file` always prompt `[Y/n]` before doing anything — same confirm-first posture as `-e`. Declining just tells the model to try another approach; it doesn't abort the run. `read_file` asks too, except for ordinary files under the current directory. A dim `thinking…` line (and the model's reasoning, if any) shows on stderr between steps. If `--max-steps` (default 4) runs out, `qp` makes one last call with tools disabled so the model summarizes what it found. Steps are not streamed, so each may take up to 5 minutes before timing out; a request that was sent but got no answer is never retried (it could be billed twice). Long command output is cut in the middle — the model sees the start and, mostly, the end, where the errors are. The hosted web tools are only sent to OpenRouter — other providers (and the Ollama fallback) would reject them.
 
 The prompt for this mode lives in `agent_system_prompt` in `config.json`, seeded like the other per-mode prompts — edit it with `qp --config-edit` (add `-t` for the picker).
 
@@ -175,7 +175,7 @@ There is no sandbox. A command you accept runs in your shell, in the current dir
 | `-e` | runs one generated shell command | `[Y/n/e/r]`, every time |
 | `-a`: `run_shell` | runs a shell command (stopped after 120 s) and sends its output to the model | `[Y/n]`, every time |
 | `-a`: `write_file` | creates or **replaces** a file; the prompt shows the path and size, not the content | `[Y/n]`, every time |
-| `-a`: `read_file` | reads any file your user can read and sends its text (first 16,000 characters) to the model | **none**, only a `→ reading: …` line |
+| `-a`: `read_file` | reads a file and sends its text (first 16,000 characters) to the model | `[Y/n]` outside the current directory, for names that suggest secrets (`.env`, keys, `.ssh`, credentials…), and for everything when `qp` is started in your home directory or above; otherwise only a `→ reading: …` line. Links are resolved first |
 | `-a`: web search/fetch | runs on OpenRouter's side | **none**; `--no-web` disables it |
 | default, `-c` | print text, execute nothing | not needed |
 
@@ -183,7 +183,7 @@ There is no sandbox. A command you accept runs in your shell, in the current dir
 - Control and invisible characters in a command are spelled out (`\x1b`, `\r`…), so what you see is what would run.
 - If the connection fails while a command is being received, `-e` stops instead of proposing half of it. If a reply merely looks cut off, a warning precedes the prompt.
 - `-f` keeps the previous mode: after `-e` it proposes a new command, after `-a` it starts the agent again. The same confirmations apply.
-- Do not use `-a` where files the model must not see are readable. The web tools could send out what was read.
+- Secrets are recognized by file name only: an ordinary-looking file under the current directory is read without asking. Do not use `-a` where files the model must not see are readable. The web tools could send out what was read.
 
 ## Model routing (no code needed)
 
