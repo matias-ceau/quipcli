@@ -3,6 +3,17 @@
 Versions follow [semver](https://semver.org). Releases before 0.6.0 are only
 described by their git tags.
 
+## Unreleased
+
+### Changed
+
+- `-a` asks before `read_file` reads outside the current directory or a file whose name suggests secrets. Links are resolved first.
+
+### Fixed
+
+- `-a`: a command whose output is not valid UTF-8 is no longer reported to the model as an error.
+- `-a`: the model is told the exit code of a command that failed with some output.
+
 ## 0.6.0 — 2026-12-24
 
 ### Added

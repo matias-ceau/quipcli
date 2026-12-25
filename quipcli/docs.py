@@ -252,7 +252,8 @@ AGENT MODE (-a)
                        Prompts [Y/n] before running — same confirm-first
                        posture as -e. Declining tells the model to try a
                        different approach rather than aborting the run.
-      read_file        Read a local text file. No confirmation.
+      read_file        Read a local text file. Prompts [Y/n] outside the
+                       current directory and for likely secrets.
       write_file       Write text to a local file (creates parent dirs).
                        Prompts [Y/n] before writing.
       web search/fetch OpenRouter's hosted openrouter:web_search /
@@ -286,8 +287,11 @@ SECURITY (-e, -a)
       -a run_shell     confirmed [Y/n] every time; output goes to the model.
       -a write_file    confirmed [Y/n] every time; replaces the file. The
                        prompt shows the path and size, not the content.
-      -a read_file     NOT confirmed: any file your user can read may be
-                       sent to the model (first 16,000 characters).
+      -a read_file     confirmed [Y/n] outside the current directory, for
+                       names that suggest secrets (.env, keys, .ssh...),
+                       and always when started in ~ or above. Other files
+                       are NOT confirmed. The first 16,000 characters go
+                       to the model.
       -a web tools     NOT confirmed, run by OpenRouter; --no-web disables.
       chat, -c         execute nothing.
 

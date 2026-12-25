@@ -1288,22 +1288,115 @@ class TestToolsModule:
             "read_file", "{not json"
         )
 
-    def test_execute_tool_call_dispatches_read_file(self, tmp_path):
+    def test_execute_tool_call_dispatches_read_file(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
         f = tmp_path / "note.txt"
         f.write_text("hello there")
         result = quipcli.execute_tool_call("read_file", json.dumps({"path": str(f)}))
         assert result == "hello there"
 
-    def test_read_file_missing_returns_error(self, tmp_path):
+    def test_read_file_missing_returns_error(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
         result = quipcli.read_file({"path": str(tmp_path / "missing.txt")})
         assert "Error reading file" in result
 
-    def test_read_file_truncates_long_content(self, tmp_path):
+    def test_read_file_truncates_long_content(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
         f = tmp_path / "big.txt"
         f.write_text("x" * 20000)
         result = quipcli.read_file({"path": str(f)})
         assert result.endswith("...[truncated]")
         assert len(result) < 20000
+
+    def _read(self, path, answer):
+        """The tool's result, and how many times the user was asked."""
+        with patch("builtins.input", return_value=answer) as ask:
+            result = quipcli.read_file({"path": str(path)})
+        return result, ask.call_count
+
+    @pytest.fixture
+    def project(self, tmp_path, monkeypatch):
+        """A current directory with a neighbour the model should not reach freely."""
+        project = tmp_path / "project"
+        project.mkdir()
+        (tmp_path / "outside.txt").write_text("outside")
+        monkeypatch.chdir(project)
+        return project
+
+    @pytest.mark.parametrize(
+        "name", ["notes.txt", "src/environment.py", ".github/ci.yml"]
+    )
+    def test_read_file_in_the_current_directory_does_not_ask(self, project, name):
+        (project / name).parent.mkdir(exist_ok=True)
+        (project / name).write_text("plain")
+        assert self._read(name, "n") == ("plain", 0)
+
+    @pytest.mark.parametrize("path", ["../outside.txt", "{parent}/outside.txt"])
+    def test_read_file_outside_the_current_directory_asks(self, project, path):
+        path = path.format(parent=project.parent)
+        assert self._read(path, "y") == ("outside", 1)
+        result, asked = self._read(path, "n")
+        assert "declined" in result and "outside" not in result and asked == 1
+
+    def test_read_file_follows_links_before_deciding(self, project, capsys):
+        (project / "notes.txt").symlink_to(project.parent / "outside.txt")
+        result, asked = self._read("notes.txt", "n")
+        assert "declined" in result and asked == 1
+        # The real file is what the user has to judge.
+        assert str(project.parent / "outside.txt") in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            ".env",
+            ".env.local",
+            "prod.env",
+            ".ssh/config",
+            "id_ed25519",
+            "server.PEM",
+            "tls.key",
+            ".netrc",
+            "credentials.json",
+            ".aws/config",
+            "secrets.toml",
+        ],
+    )
+    def test_read_file_asks_for_sensitive_files_anywhere(self, project, name):
+        (project / name).parent.mkdir(exist_ok=True)
+        (project / name).write_text("hunter2")
+        result, asked = self._read(name, "n")
+        assert "declined" in result and "hunter2" not in result and asked == 1
+
+    def test_read_file_link_with_a_sensitive_name_asks(self, project):
+        (project / "plain.txt").write_text("hunter2")
+        (project / ".env").symlink_to("plain.txt")
+        assert self._read(".env", "n")[1] == 1
+
+    def test_read_file_from_home_asks_for_everything(self, project, monkeypatch):
+        """Started in ~, "the current directory" would cover all personal files."""
+        (project / "diary.txt").write_text("dear diary")
+        monkeypatch.setenv("HOME", str(project))
+        assert self._read("diary.txt", "n")[1] == 1
+
+    def test_read_file_without_a_terminal_declines(self, project):
+        with (
+            patch("builtins.input", side_effect=EOFError),
+            patch("quipcli.tools._open_tty", side_effect=OSError),
+        ):
+            result = quipcli.read_file({"path": "../outside.txt"})
+        assert "declined" in result
+
+    def test_run_shell_output_that_is_not_utf8_is_kept(self):
+        with patch("builtins.input", return_value="y"):
+            result = quipcli.execute_tool_call(
+                "run_shell", json.dumps({"command": r"printf 'caf\351 ok'"})
+            )
+        assert result == "caf\ufffd ok"
+
+    def test_run_shell_reports_a_failure_with_its_output(self):
+        with patch("builtins.input", return_value="y"):
+            result = quipcli.run_shell({"command": r"printf '\351 bad'; exit 3"})
+        assert result == "\ufffd bad\n(exit code 3)"
 
     def test_write_file_confirmed_writes_content(self, tmp_path):
         target = tmp_path / "sub" / "out.txt"
@@ -1338,6 +1431,7 @@ class TestToolsModule:
             shell=True,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=120,
             check=False,
         )

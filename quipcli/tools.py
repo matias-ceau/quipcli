@@ -2,15 +2,45 @@
 server tools (executed entirely on OpenRouter's side — see server_tools()).
 
 Local tools mirror execute.py's confirm-before-running UX so agent mode
-never runs a command or touches a file without an explicit [Y/n]."""
+never runs a command or writes a file without an explicit [Y/n]. Reading asks
+too, except for ordinary files under the current directory."""
 
 import json
 import subprocess
 import sys
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import IO
 
 _MAX_OUTPUT_CHARS = 4000
+
+# Names, of a file or of any directory above it, that usually hold secrets.
+_SENSITIVE_NAMES = (
+    ".env*",
+    "*.env",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.kdbx",
+    "id_rsa*",
+    "id_dsa*",
+    "id_ecdsa*",
+    "id_ed25519*",
+    "*credentials*",
+    "*secret*",
+    ".netrc",
+    ".pgpass",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".password-store",
+)
 
 
 def _open_tty() -> IO[str]:
@@ -101,6 +131,7 @@ def run_shell(args: dict) -> str:
             shell=True,
             capture_output=True,
             text=True,
+            errors="replace",  # the command ran: its output must not become an error
             timeout=120,
             check=False,
         )
@@ -108,14 +139,35 @@ def run_shell(args: dict) -> str:
         return "Error: command timed out after 120s."
     output = (result.stdout + result.stderr).strip()
     output = _truncate_middle(output)
-    return output or f"(exit code {result.returncode}, no output)"
+    if not output:
+        return f"(exit code {result.returncode}, no output)"
+    if result.returncode:
+        return f"{output}\n(exit code {result.returncode})"
+    return output
+
+
+def _reading_needs_confirmation(path: Path, real: Path) -> bool:
+    """Whether the user must agree before `path` is sent to the model.
+
+    `real` is `path` with links and `..` resolved: that is the file read."""
+    cwd, home = Path.cwd(), Path.home().resolve()
+    # Started in ~ or above, the current directory covers personal files.
+    if home.is_relative_to(cwd) or not real.is_relative_to(cwd):
+        return True
+    names = (*real.relative_to(cwd).parts, path.name)
+    return any(fnmatch(n.lower(), p) for n in names for p in _SENSITIVE_NAMES)
 
 
 def read_file(args: dict) -> str:
     path = Path(args.get("path", "")).expanduser()
-    print(f"\n\033[2m→ reading: {path}\033[0m", file=sys.stderr)
     try:
-        text = path.read_text(errors="replace")
+        real = path.resolve()
+        print(f"\n\033[2m→ reading: {_visible(str(real))}\033[0m", file=sys.stderr)
+        if _reading_needs_confirmation(path, real) and not _confirm(
+            "Send this file to the model? [Y/n] "
+        ):
+            return "User declined to share this file."
+        text = real.read_text(errors="replace")
     except OSError as e:
         return f"Error reading file: {e}"
     return _truncate(text, _MAX_OUTPUT_CHARS * 4)
@@ -170,7 +222,11 @@ _LOCAL_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read the contents of a local text file.",
+            "description": (
+                "Read the contents of a local text file. Outside the current "
+                "directory, or if the file may hold secrets, the user is "
+                "asked first and may decline."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
